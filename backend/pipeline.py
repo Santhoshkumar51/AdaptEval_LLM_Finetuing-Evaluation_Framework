@@ -34,7 +34,7 @@ ADAPTER_BASE = "adapters"
 
 # True  → safe on any laptop, no GPU required, returns realistic dummy results
 # False → real QLoRA pipeline, requires CUDA GPU
-TEST_MODE = False
+TEST_MODE = True
 
 
 # =============================================================================
