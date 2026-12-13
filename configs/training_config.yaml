@@ -22,8 +22,10 @@ training:
 
   logging_steps: 10
 
-  eval_strategy: epoch
-  save_strategy: epoch
+  eval_strategy: steps
+  eval_steps: 20
+  save_strategy: steps
+  save_steps: 20
 
   fp16: true
 

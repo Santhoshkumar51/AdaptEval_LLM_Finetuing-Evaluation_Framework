@@ -5,24 +5,31 @@ Evaluation is performed one model at a time so that low-VRAM GPUs do not
 need to keep both the baseline and fine-tuned models in memory simultaneously.
 
 Metrics:
-    ROUGE-L F1
-    Perplexity
+    ROUGE-L F1   (aggregate, unchanged)
+    Perplexity   (aggregate, unchanged)
+    ROUGE-1 / ROUGE-2 F1, per-sample scores, average generation latency
+    BERTScore F1 (optional, computed by the pipeline after models are released)
 
 Outputs:
     outputs/eval_metrics.json
     outputs/sample_predictions.jsonl
+    outputs/per_sample_scores.jsonl
 """
 
 import json
 import logging
 import os
 import re
-from typing import Any, Dict, List
+import time
+from collections import Counter
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
 from datasets import Dataset
 from transformers import PreTrainedModel, PreTrainedTokenizer
+
+from src.analysis import summarise_metrics
 
 
 logger = logging.getLogger(__name__)
@@ -31,6 +38,7 @@ logger = logging.getLogger(__name__)
 OUTPUT_DIR = "outputs/"
 METRICS_FILE = "outputs/eval_metrics.json"
 PREDICTIONS_FILE = "outputs/sample_predictions.jsonl"
+PER_SAMPLE_FILE = "outputs/per_sample_scores.jsonl"
 
 MAX_NEW_TOKENS = 128
 NUM_SAMPLE_OUTPUTS = 5
@@ -65,11 +73,7 @@ def _generate_response(
             pad_token_id=tokenizer.eos_token_id,
         )
 
-    generated_ids = output_ids[
-        0
-    ][
-        inputs["input_ids"].shape[1]:
-    ]
+    generated_ids = output_ids[0][inputs["input_ids"].shape[1]:]
 
     return tokenizer.decode(
         generated_ids,
@@ -81,11 +85,11 @@ def _generate_response(
 # Perplexity
 # =============================================================================
 
-def _compute_perplexity(
+def _per_sample_perplexity(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizer,
     texts: List[str],
-) -> float:
+) -> List[float]:
 
     model.eval()
 
@@ -108,25 +112,29 @@ def _compute_perplexity(
             )
 
             perplexities.append(
-                torch.exp(
-                    outputs.loss
-                ).item()
+                torch.exp(outputs.loss).item()
             )
 
-    return (
-        float(np.mean(perplexities))
-        if perplexities
-        else 0.0
-    )
+    return perplexities
+
+
+def _compute_perplexity(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizer,
+    texts: List[str],
+) -> float:
+    """Aggregate perplexity (mean of the per-sample values) — unchanged."""
+
+    perplexities = _per_sample_perplexity(model, tokenizer, texts)
+
+    return float(np.mean(perplexities)) if perplexities else 0.0
 
 
 # =============================================================================
-# ROUGE-L
+# ROUGE
 # =============================================================================
 
-def _tokenize_for_rouge(
-    text: str,
-) -> List[str]:
+def _tokenize_for_rouge(text: str) -> List[str]:
 
     return re.findall(
         r"\w+|[^\w\s]",
@@ -135,158 +143,151 @@ def _tokenize_for_rouge(
     )
 
 
-def _lcs_length(
-    a: List[str],
-    b: List[str],
-) -> int:
+def _lcs_length(a: List[str], b: List[str]) -> int:
 
     if not a or not b:
         return 0
 
-    short, long_ = (
-        (a, b)
-        if len(a) <= len(b)
-        else (b, a)
-    )
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
 
-    previous = [
-        0
-    ] * (
-        len(short) + 1
-    )
+    previous = [0] * (len(short) + 1)
 
     for token in long_:
 
-        current = [
-            0
-        ]
+        current = [0]
 
-        for j, short_token in enumerate(
-            short,
-            start=1,
-        ):
+        for j, short_token in enumerate(short, start=1):
 
             if token == short_token:
-
-                current.append(
-                    previous[j - 1] + 1
-                )
-
+                current.append(previous[j - 1] + 1)
             else:
-
-                current.append(
-                    max(
-                        previous[j],
-                        current[-1],
-                    )
-                )
+                current.append(max(previous[j], current[-1]))
 
         previous = current
 
     return previous[-1]
 
 
-def _rouge_l_f1(
-    prediction: str,
-    reference: str,
-) -> float:
+def _rouge_l_f1(prediction: str, reference: str) -> float:
 
-    pred_tokens = _tokenize_for_rouge(
-        prediction
-    )
-
-    ref_tokens = _tokenize_for_rouge(
-        reference
-    )
+    pred_tokens = _tokenize_for_rouge(prediction)
+    ref_tokens = _tokenize_for_rouge(reference)
 
     if not pred_tokens or not ref_tokens:
         return 0.0
 
-    lcs = _lcs_length(
-        pred_tokens,
-        ref_tokens,
-    )
+    lcs = _lcs_length(pred_tokens, ref_tokens)
 
-    precision = (
-        lcs / len(pred_tokens)
-    )
-
-    recall = (
-        lcs / len(ref_tokens)
-    )
+    precision = lcs / len(pred_tokens)
+    recall = lcs / len(ref_tokens)
 
     if precision + recall == 0:
         return 0.0
 
-    return (
-        2
-        * precision
-        * recall
-        / (precision + recall)
+    return 2 * precision * recall / (precision + recall)
+
+
+def _rouge_n_f1(prediction: str, reference: str, n: int) -> float:
+    """ROUGE-N F1 using the same tokenizer as ROUGE-L."""
+
+    pred = _tokenize_for_rouge(prediction)
+    ref = _tokenize_for_rouge(reference)
+
+    if len(pred) < n or len(ref) < n:
+        return 0.0
+
+    pred_counts = Counter(
+        tuple(pred[i:i + n]) for i in range(len(pred) - n + 1)
     )
+    ref_counts = Counter(
+        tuple(ref[i:i + n]) for i in range(len(ref) - n + 1)
+    )
+
+    overlap = sum((pred_counts & ref_counts).values())
+
+    if overlap == 0:
+        return 0.0
+
+    precision = overlap / sum(pred_counts.values())
+    recall = overlap / sum(ref_counts.values())
+
+    return 2 * precision * recall / (precision + recall)
 
 
 def _compute_rouge_l(
     predictions: List[str],
     references: List[str],
 ) -> float:
+    """Aggregate ROUGE-L — unchanged, so paper numbers stay the same."""
 
     if not predictions or not references:
         return 0.0
 
     scores = [
-        _rouge_l_f1(
-            pred,
-            ref,
-        )
-        for pred, ref in zip(
-            predictions,
-            references,
-        )
+        _rouge_l_f1(pred, ref)
+        for pred, ref in zip(predictions, references)
     ]
 
-    return float(
-        np.mean(scores)
-    )
+    return float(np.mean(scores))
+
+
+# =============================================================================
+# BERTScore (optional)
+# =============================================================================
+
+def compute_bertscore(
+    predictions: List[str],
+    references: List[str],
+) -> Optional[List[float]]:
+    """
+    Per-sample BERTScore F1, or None if bert-score is missing or fails.
+
+    Call this AFTER both LLMs have been released from the GPU.
+    """
+
+    try:
+        from bert_score import score as bert_score_fn
+    except ImportError:
+        logger.warning(
+            "bert-score is not installed — skipping BERTScore."
+        )
+        return None
+
+    try:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        _, _, f1 = bert_score_fn(
+            predictions,
+            references,
+            lang="en",
+            device=device,
+            batch_size=16,
+            verbose=False,
+        )
+
+        return [round(float(x), 4) for x in f1.tolist()]
+
+    except Exception:
+        logger.exception("BERTScore failed — storing null.")
+        return None
 
 
 # =============================================================================
 # Prompt / reference handling
 # =============================================================================
 
-def _split_prompt_and_reference(
-    text: str,
-):
+def _split_prompt_and_reference(text: str):
 
     if RESPONSE_DELIMITER not in text:
+        return text, ""
 
-        return (
-            text,
-            "",
-        )
+    split_at = text.index(RESPONSE_DELIMITER)
 
-    split_at = text.index(
-        RESPONSE_DELIMITER
-    )
+    prompt = text[: split_at + len(RESPONSE_DELIMITER)]
 
-    prompt = (
-        text[
-            :split_at
-            + len(RESPONSE_DELIMITER)
-        ]
-    )
+    reference = text[split_at + len(RESPONSE_DELIMITER):].strip()
 
-    reference = (
-        text[
-            split_at
-            + len(RESPONSE_DELIMITER):
-        ].strip()
-    )
-
-    return (
-        prompt,
-        reference,
-    )
+    return prompt, reference
 
 
 # =============================================================================
@@ -304,41 +305,34 @@ def evaluate_single_model(
 
     Returns:
         {
-            "rouge_l": float,
-            "perplexity": float,
+            "rouge_l": float,            # aggregate (unchanged)
+            "perplexity": float,         # aggregate (unchanged)
+            "rouge_1": float,
+            "rouge_2": float,
+            "avg_latency_s": float,
             "predictions": [...],
             "references": [...],
-            "prompts": [...]
+            "prompts": [...],
+            "per_sample": {
+                "rouge_1": [...], "rouge_2": [...], "rouge_l": [...],
+                "perplexity": [...]
+            }
         }
     """
 
     if "text" not in test_dataset.column_names:
+        raise ValueError("test_dataset must contain a 'text' column.")
 
-        raise ValueError(
-            "test_dataset must contain a 'text' column."
-        )
-
-    test_texts = test_dataset[
-        "text"
-    ]
+    test_texts = test_dataset["text"]
 
     if not test_texts:
-
-        raise ValueError(
-            "test_dataset is empty."
-        )
+        raise ValueError("test_dataset is empty.")
 
     prompts = []
     references = []
 
     for text in test_texts:
-
-        prompt, reference = (
-            _split_prompt_and_reference(
-                text
-            )
-        )
-
+        prompt, reference = _split_prompt_and_reference(text)
         prompts.append(prompt)
         references.append(reference)
 
@@ -348,48 +342,75 @@ def evaluate_single_model(
         len(prompts),
     )
 
-    predictions = [
-        _generate_response(
-            model,
-            tokenizer,
-            prompt,
+    predictions: List[str] = []
+    latencies: List[float] = []
+
+    for prompt in prompts:
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        started = time.perf_counter()
+
+        predictions.append(
+            _generate_response(model, tokenizer, prompt)
         )
-        for prompt in prompts
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        latencies.append(time.perf_counter() - started)
+
+    logger.info("Computing %s ROUGE...", model_label)
+
+    rouge_l = _compute_rouge_l(predictions, references)
+
+    rouge_l_scores = [
+        _rouge_l_f1(p, r) for p, r in zip(predictions, references)
+    ]
+    rouge_1_scores = [
+        _rouge_n_f1(p, r, 1) for p, r in zip(predictions, references)
+    ]
+    rouge_2_scores = [
+        _rouge_n_f1(p, r, 2) for p, r in zip(predictions, references)
     ]
 
-    logger.info(
-        "Computing %s ROUGE-L...",
-        model_label,
-    )
+    # Sanity check: per-sample mean must equal the aggregate ROUGE-L.
+    if abs(float(np.mean(rouge_l_scores)) - rouge_l) > 1e-9:
+        logger.warning(
+            "Per-sample ROUGE-L mean differs from aggregate ROUGE-L!"
+        )
 
-    rouge_l = _compute_rouge_l(
-        predictions,
-        references,
-    )
+    logger.info("Computing %s perplexity...", model_label)
 
-    logger.info(
-        "Computing %s perplexity...",
-        model_label,
-    )
-
-    perplexity = _compute_perplexity(
+    perplexity_scores = _per_sample_perplexity(
         model,
         tokenizer,
         test_texts,
     )
 
+    perplexity = (
+        float(np.mean(perplexity_scores)) if perplexity_scores else 0.0
+    )
+
+    def r4(values):
+        return [round(float(v), 4) for v in values]
+
     return {
-        "rouge_l": round(
-            rouge_l,
-            4,
-        ),
-        "perplexity": round(
-            perplexity,
-            4,
-        ),
+        "rouge_l": round(rouge_l, 4),
+        "perplexity": round(perplexity, 4),
+        "rouge_1": round(float(np.mean(rouge_1_scores)), 4),
+        "rouge_2": round(float(np.mean(rouge_2_scores)), 4),
+        "avg_latency_s": round(float(np.mean(latencies)), 3),
         "predictions": predictions,
         "references": references,
         "prompts": prompts,
+        "per_sample": {
+            "rouge_1": r4(rouge_1_scores),
+            "rouge_2": r4(rouge_2_scores),
+            "rouge_l": r4(rouge_l_scores),
+            "perplexity": r4(perplexity_scores),
+        },
     }
 
 
@@ -407,40 +428,18 @@ def build_sample_comparisons(
 
     count = min(
         n,
-        len(
-            baseline_result[
-                "predictions"
-            ]
-        ),
-        len(
-            finetuned_result[
-                "predictions"
-            ]
-        ),
+        len(baseline_result["predictions"]),
+        len(finetuned_result["predictions"]),
     )
 
     for i in range(count):
 
         samples.append(
             {
-                "input": baseline_result[
-                    "prompts"
-                ][i],
-
-                "baseline_output":
-                    baseline_result[
-                        "predictions"
-                    ][i],
-
-                "finetuned_output":
-                    finetuned_result[
-                        "predictions"
-                    ][i],
-
-                "reference":
-                    baseline_result[
-                        "references"
-                    ][i],
+                "input": baseline_result["prompts"][i],
+                "baseline_output": baseline_result["predictions"][i],
+                "finetuned_output": finetuned_result["predictions"][i],
+                "reference": baseline_result["references"][i],
             }
         )
 
@@ -456,102 +455,58 @@ def save_evaluation_results(
     finetuned_result: Dict[str, Any],
 ) -> Dict[str, Any]:
 
-    baseline_rouge = baseline_result[
-        "rouge_l"
-    ]
+    metrics = summarise_metrics(baseline_result, finetuned_result)
 
-    finetuned_rouge = finetuned_result[
-        "rouge_l"
-    ]
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    baseline_ppl = baseline_result[
-        "perplexity"
-    ]
+    with open(METRICS_FILE, "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
 
-    finetuned_ppl = finetuned_result[
-        "perplexity"
-    ]
-
-    metrics = {
-
-        "baseline": {
-            "rouge_l": baseline_rouge,
-            "perplexity": baseline_ppl,
-        },
-
-        "finetuned": {
-            "rouge_l": finetuned_rouge,
-            "perplexity": finetuned_ppl,
-        },
-
-        "improvement": {
-            "rouge_l_delta": round(
-                finetuned_rouge
-                - baseline_rouge,
-                4,
-            ),
-
-            "perplexity_delta": round(
-                baseline_ppl
-                - finetuned_ppl,
-                4,
-            ),
-        },
-    }
-
-    os.makedirs(
-        OUTPUT_DIR,
-        exist_ok=True,
-    )
-
-    with open(
-        METRICS_FILE,
-        "w",
-        encoding="utf-8",
-    ) as f:
-
-        json.dump(
-            metrics,
-            f,
-            indent=2,
-        )
-
-    logger.info(
-        "Metrics saved → %s",
-        METRICS_FILE,
-    )
+    logger.info("Metrics saved → %s", METRICS_FILE)
 
     samples = build_sample_comparisons(
         baseline_result,
         finetuned_result,
     )
 
-    with open(
-        PREDICTIONS_FILE,
-        "w",
-        encoding="utf-8",
-    ) as f:
-
+    with open(PREDICTIONS_FILE, "w", encoding="utf-8") as f:
         for sample in samples:
+            f.write(json.dumps(sample) + "\n")
 
+    logger.info("Sample predictions saved → %s", PREDICTIONS_FILE)
+
+    # Per-sample scores for every test example (useful for the paper).
+    base_ps = baseline_result.get("per_sample", {})
+    tuned_ps = finetuned_result.get("per_sample", {})
+
+    def pick(ps, i):
+        return {
+            k: v[i] for k, v in ps.items() if v and i < len(v)
+        }
+
+    with open(PER_SAMPLE_FILE, "w", encoding="utf-8") as f:
+        for i in range(len(baseline_result["prompts"])):
             f.write(
-                json.dumps(sample)
+                json.dumps(
+                    {
+                        "index": i,
+                        "baseline": pick(base_ps, i),
+                        "finetuned": pick(tuned_ps, i),
+                    }
+                )
                 + "\n"
             )
 
-    logger.info(
-        "Sample predictions saved → %s",
-        PREDICTIONS_FILE,
-    )
+    logger.info("Per-sample scores saved → %s", PER_SAMPLE_FILE)
 
     logger.info(
         "Evaluation complete — "
         "Baseline: ROUGE-L=%.4f | Perplexity=%.2f | "
         "Fine-tuned: ROUGE-L=%.4f | Perplexity=%.2f",
-        baseline_rouge,
-        baseline_ppl,
-        finetuned_rouge,
-        finetuned_ppl,
+        metrics["baseline"]["rouge_l"],
+        metrics["baseline"]["perplexity"],
+        metrics["finetuned"]["rouge_l"],
+        metrics["finetuned"]["perplexity"],
     )
 
     return metrics

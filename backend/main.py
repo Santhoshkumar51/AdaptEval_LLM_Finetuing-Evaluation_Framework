@@ -12,7 +12,7 @@ from typing import Dict, Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routes import models, finetune, results
+from backend.api.routes import models, finetune, results, playground
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -59,7 +59,7 @@ app.add_middleware(
 app.include_router(models.router, prefix="/api/models", tags=["Models"])
 app.include_router(finetune.router, prefix="/api/finetune", tags=["Fine-Tuning"])
 app.include_router(results.router, prefix="/api/results", tags=["Results"])
-
+app.include_router(playground.router, prefix="/api/results", tags=["Playground"])
 
 # ── Health check ──────────────────────────────────────────────────────────────
 @app.get("/health", tags=["Health"])

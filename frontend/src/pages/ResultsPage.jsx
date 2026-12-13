@@ -1,5 +1,9 @@
 import MetricsCard from "../components/MetricsCard";
 import SampleComparison from "../components/SampleComparison";
+import WinRateBar from "../components/WinRateBar";
+import ScoreHistogram from "../components/ScoreHistogram";
+import ExamplesList from "../components/ExamplesList";
+import PromptPlayground from "../components/PromptPlayground";
 import LossChart from "../LossChart";
 import { adapterDownloadUrl } from "../api/adapteval";
 
@@ -7,10 +11,13 @@ import { adapterDownloadUrl } from "../api/adapteval";
   Results dashboard.
 
   The page provides:
-    - Quantitative baseline vs fine-tuned comparison
+    - Quantitative baseline vs fine-tuned comparison (+ confidence intervals)
     - Dataset split statistics
-    - Training loss curve
+    - Win rate and score distribution
+    - Step-level training loss curve
+    - Best / worst examples
     - Qualitative sample comparison
+    - Prompt playground
     - One adapter download action
     - JSON results export
 */
@@ -26,6 +33,11 @@ function exportResults(results, jobId, modelId) {
     improvement: results.improvement,
     adapter: results.adapter,
     loss_history: results.loss_history,
+    step_history: results.step_history,
+    win_stats: results.win_stats,
+    score_histogram: results.score_histogram,
+    confidence_intervals: results.confidence_intervals,
+    examples: results.examples,
   };
 
   const blob = new Blob(
@@ -59,7 +71,12 @@ export default function ResultsPage({
     samples = [],
     adapter,
     loss_history = [],
+    step_history = [],
     dataset_stats,
+    win_stats,
+    score_histogram = [],
+    confidence_intervals = {},
+    examples,
   } = results;
 
   return (
@@ -68,21 +85,14 @@ export default function ResultsPage({
       {/* Header */}
       <div className="results-header">
         <div>
-          <div className="eyebrow">
-            Evaluation complete
-          </div>
+          <div className="eyebrow">Evaluation complete</div>
 
-          <h1 className="page-title">
-            Results
-          </h1>
+          <h1 className="page-title">Results</h1>
 
           <p className="page-sub results-sub">
             {modelId?.split("/").pop()}
             {" · "}
-            <span
-              className="mono"
-              style={{ fontSize: 12 }}
-            >
+            <span className="mono" style={{ fontSize: 12 }}>
               {jobId?.slice(0, 8)}
             </span>
           </p>
@@ -98,17 +108,8 @@ export default function ResultsPage({
         >
           <button
             className="btn btn-outline"
-            onClick={() =>
-              exportResults(
-                results,
-                jobId,
-                modelId
-              )
-            }
-            style={{
-              fontSize: 12,
-              padding: "9px 14px",
-            }}
+            onClick={() => exportResults(results, jobId, modelId)}
+            style={{ fontSize: 12, padding: "9px 14px" }}
           >
             ↗ Export results
           </button>
@@ -126,9 +127,7 @@ export default function ResultsPage({
 
       {/* Completion banner */}
       <div className="result-hero">
-        <div className="result-hero-icon">
-          ✓
-        </div>
+        <div className="result-hero-icon">✓</div>
 
         <div>
           <div className="result-hero-title">
@@ -136,20 +135,16 @@ export default function ResultsPage({
           </div>
 
           <div className="result-hero-text">
-            The fine-tuned model is compared with
-            the original base model on the same
-            held-out evaluation set.
+            The fine-tuned model is compared with the original base model
+            on the same held-out evaluation set.
           </div>
         </div>
 
         <div className="result-hero-meta">
-          <span>
-            Held-out evaluation
-          </span>
+          <span>Held-out evaluation</span>
 
           <span>
-            {adapter.trained_params_pct.toFixed(3)}%
-            {" "}trainable
+            {adapter.trained_params_pct.toFixed(3)}% trainable
           </span>
         </div>
       </div>
@@ -157,64 +152,40 @@ export default function ResultsPage({
       {/* Dataset statistics */}
       {dataset_stats && (
         <div className="card results-card">
-          <div className="card-label">
-            Dataset
-          </div>
+          <div className="card-label">Dataset</div>
 
-          <div
-            className="card-heading"
-            style={{ marginBottom: 18 }}
-          >
+          <div className="card-heading" style={{ marginBottom: 18 }}>
             Split statistics
           </div>
 
           <div
             style={{
               display: "grid",
-              gridTemplateColumns:
-                "repeat(4, 1fr)",
+              gridTemplateColumns: "repeat(4, 1fr)",
               gap: 12,
             }}
           >
             {[
-              {
-                label: "Total uploaded",
-                value: dataset_stats.total,
-              },
-              {
-                label: "Training split",
-                value: dataset_stats.train,
-              },
-              {
-                label: "Validation split",
-                value: dataset_stats.val,
-              },
-              {
-                label: "Test split",
-                value: dataset_stats.test,
-              },
+              { label: "Total uploaded", value: dataset_stats.total },
+              { label: "Training split", value: dataset_stats.train },
+              { label: "Validation split", value: dataset_stats.val },
+              { label: "Test split", value: dataset_stats.test },
             ].map((stat) => (
               <div
                 key={stat.label}
                 style={{
-                  background:
-                    "var(--bg-surface)",
-                  border:
-                    "1px solid var(--border)",
-                  borderRadius:
-                    "var(--radius-sm)",
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-sm)",
                   padding: "12px 16px",
                 }}
               >
                 <div
                   style={{
                     fontSize: 10,
-                    color:
-                      "var(--text-muted)",
-                    textTransform:
-                      "uppercase",
-                    letterSpacing:
-                      "0.06em",
+                    color: "var(--text-muted)",
+                    textTransform: "uppercase",
+                    letterSpacing: "0.06em",
                     marginBottom: 6,
                   }}
                 >
@@ -223,12 +194,10 @@ export default function ResultsPage({
 
                 <div
                   style={{
-                    fontFamily:
-                      "var(--font-mono)",
+                    fontFamily: "var(--font-mono)",
                     fontSize: 20,
                     fontWeight: 600,
-                    color:
-                      "var(--text-primary)",
+                    color: "var(--text-primary)",
                   }}
                 >
                   {stat.value.toLocaleString()}
@@ -244,9 +213,8 @@ export default function ResultsPage({
               color: "var(--text-muted)",
             }}
           >
-            80 / 10 / 10 train-validation-test
-            split · baseline and fine-tuned models
-            are evaluated on the same test split
+            80 / 10 / 10 train-validation-test split · baseline and
+            fine-tuned models are evaluated on the same test split
           </div>
         </div>
       )}
@@ -255,9 +223,7 @@ export default function ResultsPage({
       <div className="card results-card">
         <div className="card-heading-row">
           <div>
-            <div className="card-label">
-              Quantitative evaluation
-            </div>
+            <div className="card-label">Quantitative evaluation</div>
 
             <div className="card-heading">
               Baseline vs fine-tuned model
@@ -282,23 +248,43 @@ export default function ResultsPage({
           finetuned={finetuned}
           improvement={improvement}
           adapter={adapter}
+          confidenceIntervals={confidence_intervals}
         />
+      </div>
+
+      {/* Per-sample analysis */}
+      <div className="card results-card">
+        <div className="card-label">Per-sample analysis</div>
+
+        <div className="card-heading">Win rate and score distribution</div>
+
+        <div
+          className="card-description"
+          style={{ margin: "6px 0 20px" }}
+        >
+          Every test sample is scored for both models; a win means a higher
+          ROUGE-L for the fine-tuned model.
+        </div>
+
+        <WinRateBar winStats={win_stats} />
+
+        <div className="divider" />
+
+        <div className="chart-title">ROUGE-L score distribution</div>
+
+        <ScoreHistogram bins={score_histogram} />
       </div>
 
       {/* Training dynamics */}
       <div className="card results-card">
-        <div className="card-label">
-          Training dynamics
-        </div>
+        <div className="card-label">Training dynamics</div>
 
-        <div
-          className="card-heading"
-          style={{ marginBottom: 18 }}
-        >
+        <div className="card-heading" style={{ marginBottom: 18 }}>
           Loss curve
         </div>
 
         <LossChart
+          stepHistory={step_history}
           lossHistory={loss_history}
         />
 
@@ -309,42 +295,63 @@ export default function ResultsPage({
             color: "var(--text-muted)",
           }}
         >
-          Training and validation loss recorded
-          during fine-tuning.
+          Training loss is logged every few steps; validation loss is
+          measured at each evaluation step.
         </div>
+      </div>
+
+      {/* Best / worst examples */}
+      <div className="card results-card">
+        <div className="card-label">Error analysis</div>
+
+        <div className="card-heading">Best and worst examples</div>
+
+        <div
+          className="card-description"
+          style={{ margin: "6px 0 18px" }}
+        >
+          Test samples where fine-tuning changed ROUGE-L the most, in either
+          direction.
+        </div>
+
+        <ExamplesList examples={examples} />
       </div>
 
       {/* Qualitative evaluation */}
       <div className="card results-card">
-        <div className="card-label">
-          Qualitative evaluation
-        </div>
+        <div className="card-label">Qualitative evaluation</div>
 
-        <div className="card-heading">
-          Sample output comparison
-        </div>
+        <div className="card-heading">Sample output comparison</div>
 
         <div
           className="card-description"
-          style={{
-            margin: "6px 0 18px",
-          }}
+          style={{ margin: "6px 0 18px" }}
         >
-          Representative responses from the same
-          held-out test set.
+          Representative responses from the same held-out test set.
         </div>
 
-        <SampleComparison
-          samples={samples}
-        />
+        <SampleComparison samples={samples} />
+      </div>
+
+      {/* Prompt playground */}
+      <div className="card results-card">
+        <div className="card-label">Playground</div>
+
+        <div className="card-heading">Try your own prompt</div>
+
+        <div
+          className="card-description"
+          style={{ margin: "6px 0 18px" }}
+        >
+          Runs the base model and the fine-tuned adapter on the same prompt.
+        </div>
+
+        <PromptPlayground jobId={jobId} samples={samples} />
       </div>
 
       {/* Footer */}
       <div className="results-footer-action">
-        <button
-          className="btn btn-outline"
-          onClick={onReset}
-        >
+        <button className="btn btn-outline" onClick={onReset}>
           Run another fine-tune
         </button>
       </div>

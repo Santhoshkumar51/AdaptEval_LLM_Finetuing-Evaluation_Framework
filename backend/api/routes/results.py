@@ -111,49 +111,35 @@ async def get_results(
         job_id=job_id,
         model_id=job["model_id"],
 
-        baseline=ModelMetrics(
-            **results["baseline"]
-        ),
-
-        finetuned=ModelMetrics(
-            **results["finetuned"]
-        ),
-
-        improvement=ImprovementMetrics(
-            **results["improvement"]
-        ),
+        baseline=ModelMetrics(**results["baseline"]),
+        finetuned=ModelMetrics(**results["finetuned"]),
+        improvement=ImprovementMetrics(**results["improvement"]),
 
         samples=[
             SamplePrediction(**sample)
-            for sample in results.get(
-                "samples",
-                [],
-            )
+            for sample in results.get("samples", [])
         ],
 
-        adapter=AdapterInfo(
-            **results["adapter"]
-        ),
+        adapter=AdapterInfo(**results["adapter"]),
 
         loss_history=[
             LossPoint(**point)
-            for point in results.get(
-                "loss_history",
-                [],
-            )
+            for point in results.get("loss_history", [])
         ],
 
         dataset_stats=DatasetStats(
             **results.get(
                 "dataset_stats",
-                {
-                    "train": 0,
-                    "val": 0,
-                    "test": 0,
-                    "total": 0,
-                },
+                {"train": 0, "val": 0, "test": 0, "total": 0},
             )
         ),
+
+        # New fields — plain dicts are validated by pydantic.
+        step_history=results.get("step_history", []),
+        win_stats=results.get("win_stats"),
+        score_histogram=results.get("score_histogram", []),
+        confidence_intervals=results.get("confidence_intervals", {}),
+        examples=results.get("examples"),
     )
 
 

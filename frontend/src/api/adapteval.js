@@ -75,3 +75,21 @@ export async function fetchResults(jobId) {
 export function adapterDownloadUrl(jobId) {
   return `${BASE}/results/${jobId}/download`;
 }
+/**
+ * POST /api/results/{jobId}/generate
+ * Runs one custom prompt through the baseline and the fine-tuned model.
+ * Returns { prompt, baseline_output, finetuned_output,
+ *           baseline_latency_s, finetuned_latency_s }.
+ *
+ * @param {string} jobId
+ * @param {string} prompt
+ * @param {number} maxNewTokens
+ */
+export async function generateComparison(jobId, prompt, maxNewTokens = 128) {
+  const res = await fetch(`${BASE}/results/${jobId}/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, max_new_tokens: maxNewTokens }),
+  });
+  return handleResponse(res);
+}

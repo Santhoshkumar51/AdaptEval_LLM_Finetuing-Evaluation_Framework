@@ -195,19 +195,31 @@ def build_training_arguments(
     )
 
     # ------------------------------------------------------------------
-    # Evaluation strategy
+    # Evaluation + saving strategy
     #
-    # Newer Transformers:
-    #     eval_strategy
-    #
-    # Older Transformers:
-    #     evaluation_strategy
+    # eval and save must use the same strategy AND (for "steps") a save
+    # interval that is a multiple of the eval interval; otherwise
+    # load_best_model_at_end is silently disabled below.
     # ------------------------------------------------------------------
 
-    eval_strategy = training_cfg.get(
-        "eval_strategy",
-        "epoch",
-    )
+    eval_strategy = training_cfg.get("eval_strategy", "epoch")
+    save_strategy = training_cfg.get("save_strategy", "epoch")
+
+    eval_steps = int(training_cfg.get("eval_steps", 20))
+    save_steps = int(training_cfg.get("save_steps", eval_steps))
+
+    if (
+        eval_strategy == "steps"
+        and save_strategy == "steps"
+        and save_steps % eval_steps != 0
+    ):
+        logger.warning(
+            "save_steps (%d) is not a multiple of eval_steps (%d) — "
+            "using save_steps = eval_steps.",
+            save_steps,
+            eval_steps,
+        )
+        save_steps = eval_steps
 
     if "eval_strategy" in supported:
 
@@ -225,21 +237,13 @@ def build_training_arguments(
             "Evaluation strategy will not be explicitly configured."
         )
 
-    # ------------------------------------------------------------------
-    # Saving strategy
-    # ------------------------------------------------------------------
+    _add_if_supported(kwargs, supported, "save_strategy", save_strategy)
 
-    save_strategy = training_cfg.get(
-        "save_strategy",
-        "epoch",
-    )
+    if eval_strategy == "steps":
+        _add_if_supported(kwargs, supported, "eval_steps", eval_steps)
 
-    _add_if_supported(
-        kwargs,
-        supported,
-        "save_strategy",
-        save_strategy,
-    )
+    if save_strategy == "steps":
+        _add_if_supported(kwargs, supported, "save_steps", save_steps)
 
     # ------------------------------------------------------------------
     # Logging

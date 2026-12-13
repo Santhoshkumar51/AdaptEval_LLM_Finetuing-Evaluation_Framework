@@ -10,31 +10,33 @@ import {
 } from "recharts";
 
 /*
-  Training loss curve — shows train_loss and eval_loss per epoch.
-  Renders nothing if loss_history is empty (test mode with no real training).
+  Training loss curve.
+
+  Preferred: step-level history (train loss every logging step, eval loss
+  at every evaluation step). Falls back to the per-epoch history for old
+  results that have no step data.
 */
-export default function LossChart({ lossHistory = [] }) {
-  if (!lossHistory || lossHistory.length === 0) {
+export default function LossChart({ stepHistory = [], lossHistory = [] }) {
+
+  const useSteps = Array.isArray(stepHistory) && stepHistory.length > 0;
+  const data = useSteps ? stepHistory : lossHistory;
+
+  if (!data || data.length === 0) {
     return (
-      <div style={{
-        padding: "24px",
-        textAlign: "center",
-        background: "var(--bg-surface)",
-        borderRadius: "var(--radius-sm)",
-        color: "var(--text-muted)",
-        fontSize: 13,
-      }}>
+      <div className="empty-state">
         Loss curve will appear here after a real training run.
       </div>
     );
   }
 
+  const xKey = useSteps ? "step" : "epoch";
+
   return (
-    <div style={{ height: 220 }}>
+    <div style={{ height: 240 }}>
       <ResponsiveContainer width="100%" height="100%">
         <LineChart
-          data={lossHistory}
-          margin={{ top: 4, right: 12, left: -10, bottom: 0 }}
+          data={data}
+          margin={{ top: 4, right: 12, left: -10, bottom: 14 }}
         >
           <CartesianGrid
             strokeDasharray="3 3"
@@ -42,14 +44,17 @@ export default function LossChart({ lossHistory = [] }) {
             vertical={false}
           />
           <XAxis
-            dataKey="epoch"
+            dataKey={xKey}
+            type={useSteps ? "number" : "category"}
+            domain={useSteps ? ["dataMin", "dataMax"] : undefined}
+            allowDecimals={false}
             tick={{ fill: "#8b9ab8", fontSize: 11 }}
             axisLine={false}
             tickLine={false}
             label={{
-              value: "Epoch",
+              value: useSteps ? "Step" : "Epoch",
               position: "insideBottom",
-              offset: -2,
+              offset: -8,
               fill: "#5b6982",
               fontSize: 11,
             }}
@@ -59,6 +64,7 @@ export default function LossChart({ lossHistory = [] }) {
             axisLine={false}
             tickLine={false}
             tickFormatter={(v) => v.toFixed(2)}
+            domain={["auto", "auto"]}
           />
           <Tooltip
             contentStyle={{
@@ -69,11 +75,21 @@ export default function LossChart({ lossHistory = [] }) {
             }}
             labelStyle={{ color: "#f0f4ff", marginBottom: 4 }}
             itemStyle={{ color: "#8b9ab8" }}
-            formatter={(value) => value.toFixed(4)}
-            labelFormatter={(label) => `Epoch ${label}`}
+            formatter={(value) =>
+              typeof value === "number" ? value.toFixed(4) : "—"
+            }
+            labelFormatter={(label, payload) => {
+              if (!useSteps) return `Epoch ${label}`;
+              const epoch = payload?.[0]?.payload?.epoch;
+              return epoch != null
+                ? `Step ${label} · epoch ${epoch}`
+                : `Step ${label}`;
+            }}
           />
           <Legend
-            wrapperStyle={{ fontSize: 12, color: "#8b9ab8", paddingTop: 12 }}
+            verticalAlign="top"
+            height={28}
+            wrapperStyle={{ fontSize: 12, color: "#8b9ab8" }}
           />
           <Line
             type="monotone"
@@ -81,7 +97,8 @@ export default function LossChart({ lossHistory = [] }) {
             name="Train loss"
             stroke="#50627e"
             strokeWidth={2}
-            dot={{ r: 3, fill: "#50627e" }}
+            connectNulls
+            dot={useSteps ? false : { r: 3, fill: "#50627e" }}
             activeDot={{ r: 5 }}
           />
           <Line
@@ -90,8 +107,9 @@ export default function LossChart({ lossHistory = [] }) {
             name="Eval loss"
             stroke="#00d4aa"
             strokeWidth={2}
-            dot={{ r: 3, fill: "#00d4aa" }}
-            activeDot={{ r: 5 }}
+            connectNulls
+            dot={{ r: useSteps ? 4 : 3, fill: "#00d4aa" }}
+            activeDot={{ r: 6 }}
           />
         </LineChart>
       </ResponsiveContainer>
