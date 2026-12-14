@@ -592,12 +592,16 @@ def run_pipeline(
             },
         )
 
+        train_started = time.time()
+
         trainer = run_training(
             model=finetuned_model,
             tokenizer=tokenizer,
             tokenized_dataset=tokenized,
             training_cfg=training_cfg,
         )
+
+        train_time_mins = (time.time() - train_started) / 60
 
         # ── Loss curves ────────────────────────────────────────────────
 
@@ -829,7 +833,7 @@ def run_pipeline(
                 "adapter": {
                     "size_mb": round(adapter_size_mb, 2),
                     "trained_params_pct": round(trained_pct, 4),
-                    "training_time_mins": round(training_time_mins, 2),
+                    "training_time_mins": round(train_time_mins, 2),
                 },
                 **analysis,
             },
