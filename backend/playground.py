@@ -26,8 +26,8 @@ IDLE_TIMEOUT_S = 600          # unload after 10 idle minutes
 WATCHDOG_INTERVAL_S = 30
 LOCK_WAIT_S = 1.0             # busy → fail fast instead of queueing
 
-# Must match the template used in data/prepare_dataset.py
-PROMPT_TEMPLATE = "### Instruction:\n{instruction}\n\n### Response:"
+# Must match the training and evaluation prompt: it ends with a newline.
+PROMPT_TEMPLATE = "### Instruction:\n{instruction}\n\n### Response:\n"
 
 
 class PlaygroundBusy(RuntimeError):

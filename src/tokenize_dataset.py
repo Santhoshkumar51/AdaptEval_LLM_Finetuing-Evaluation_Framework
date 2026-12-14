@@ -1,13 +1,25 @@
 """
 Loads processed instruction-response JSONL files and tokenizes them.
 
-The original `text` field is preserved because the evaluation stage
-uses the formatted instruction-response strings to generate prompts,
-extract references, and compute perplexity.
+Training labels
+---------------
+The full formatted text is tokenized ONCE (with character offsets). Every
+token that starts at or after the end of the "### Response:\\n" marker is a
+response token and keeps its label; every other token (BOS, instruction,
+marker) is masked with -100. An EOS token is appended to each response so
+the model learns when to stop generating.
+
+No padding is applied here. The Trainer's DataCollatorForSeq2Seq pads each
+batch dynamically and pads the labels with -100, so padding never
+contributes to the loss.
+
+The same encode_example() function is used for training and for the
+response-only perplexity in src/evaluate.py, so both use identical
+tokenization and masking.
 """
 
 import logging
-from typing import Dict
+from typing import Any, Dict, List
 
 from datasets import DatasetDict, load_dataset
 from transformers import PreTrainedTokenizer
@@ -15,7 +27,109 @@ from transformers import PreTrainedTokenizer
 
 logger = logging.getLogger(__name__)
 
-RESPONSE_DELIMITER = "### Response:"
+
+# The generation prompt ends exactly here; everything after it is the answer.
+RESPONSE_MARKER = "### Response:\n"
+
+IGNORE_INDEX = -100
+
+
+# Counters filled while mapping, reported once per dataset.
+_STATS: Dict[str, int] = {}
+
+
+def _reset_stats() -> None:
+    _STATS.update(
+        examples=0,
+        no_marker=0,
+        boundary_straddle=0,
+        truncated=0,
+        eos_added=0,
+    )
+
+
+_reset_stats()
+
+
+def encode_example(
+    text: str,
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    add_eos: bool = True,
+) -> Dict[str, Any]:
+    """
+    Tokenize one formatted example without padding.
+
+    Returns {"input_ids", "labels", "response_tokens"}; labels are -100
+    for everything except the response.
+    """
+
+    if not getattr(tokenizer, "is_fast", False):
+        raise ValueError(
+            "A fast tokenizer is required (return_offsets_mapping)."
+        )
+
+    encoded = tokenizer(
+        text,
+        truncation=False,
+        return_offsets_mapping=True,
+    )
+
+    input_ids: List[int] = list(encoded["input_ids"])
+    offsets = encoded["offset_mapping"]
+
+    _STATS["examples"] += 1
+
+    marker_pos = text.find(RESPONSE_MARKER)
+
+    if marker_pos == -1:
+
+        _STATS["no_marker"] += 1
+
+        labels = list(input_ids)
+
+    else:
+
+        response_start = marker_pos + len(RESPONSE_MARKER)
+
+        labels = []
+
+        for token_id, (start, end) in zip(input_ids, offsets):
+
+            if start >= response_start and end > start:
+                labels.append(token_id)
+            else:
+                labels.append(IGNORE_INDEX)
+
+            # A token that spans the prompt/response boundary is treated as
+            # prompt text. This should be rare with the "\n" boundary.
+            if start < response_start < end:
+                _STATS["boundary_straddle"] += 1
+
+    eos_id = tokenizer.eos_token_id
+
+    if len(input_ids) > max_length:
+
+        # Truncated responses must not end with EOS.
+        _STATS["truncated"] += 1
+
+        input_ids = input_ids[:max_length]
+        labels = labels[:max_length]
+
+    elif add_eos and eos_id is not None and len(input_ids) < max_length:
+
+        input_ids.append(eos_id)
+        labels.append(eos_id)
+
+        _STATS["eos_added"] += 1
+
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "response_tokens": sum(
+            1 for label in labels[1:] if label != IGNORE_INDEX
+        ),
+    }
 
 
 def _tokenize_and_mask(
@@ -23,83 +137,25 @@ def _tokenize_and_mask(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
 ) -> Dict:
-    """
-    Tokenize a batch of formatted examples and mask instruction
-    tokens in the training labels.
+    """Batch function for datasets.map(). The raw `text` is kept."""
 
-    The raw `text` field is intentionally NOT removed.
-    """
-
-    tokenized = tokenizer(
-        examples["text"],
-        truncation=True,
-        max_length=max_length,
-        padding="max_length",
-        return_tensors=None,
-    )
-
+    input_ids = []
+    attention_mask = []
     labels = []
 
-    for i, input_ids in enumerate(
-        tokenized["input_ids"]
-    ):
-        full_text = examples["text"][i]
+    for text in examples["text"]:
 
-        delimiter_pos = full_text.find(
-            RESPONSE_DELIMITER
-        )
+        encoded = encode_example(text, tokenizer, max_length)
 
-        if delimiter_pos == -1:
-            logger.warning(
-                "Response delimiter not found "
-                "in example %d. Training on the "
-                "complete sequence.",
-                i,
-            )
+        input_ids.append(encoded["input_ids"])
+        attention_mask.append([1] * len(encoded["input_ids"]))
+        labels.append(encoded["labels"])
 
-            labels.append(input_ids.copy())
-            continue
-
-        instruction_part = (
-            full_text[
-                :delimiter_pos
-                + len(RESPONSE_DELIMITER)
-            ]
-        )
-
-        instruction_tokens = tokenizer(
-            instruction_part,
-            truncation=True,
-            max_length=max_length,
-            return_tensors=None,
-        )
-
-        instruction_length = len(
-            instruction_tokens["input_ids"]
-        )
-
-        masked_labels = (
-            [-100] * instruction_length
-            + input_ids[instruction_length:]
-        )
-
-        masked_labels = masked_labels[
-            :max_length
-        ]
-
-        masked_labels += (
-            [-100]
-            * (
-                max_length
-                - len(masked_labels)
-            )
-        )
-
-        labels.append(masked_labels)
-
-    tokenized["labels"] = labels
-
-    return tokenized
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
 
 
 def tokenize_dataset(
@@ -109,15 +165,8 @@ def tokenize_dataset(
     tokenizer: PreTrainedTokenizer,
     max_length: int = 512,
 ) -> DatasetDict:
-    """
-    Load train/validation/test JSONL files,
-    tokenize them, and preserve the original
-    formatted text column for evaluation.
-    """
 
-    logger.info(
-        "Loading dataset splits..."
-    )
+    logger.info("Loading dataset splits...")
 
     raw_dataset = load_dataset(
         "json",
@@ -135,24 +184,36 @@ def tokenize_dataset(
         len(raw_dataset["test"]),
     )
 
-    logger.info(
-        "Tokenizing with max_length=%d...",
-        max_length,
-    )
+    logger.info("Tokenizing with max_length=%d...", max_length)
+
+    _reset_stats()
 
     tokenized_dataset = raw_dataset.map(
-        lambda examples:
-            _tokenize_and_mask(
-                examples,
-                tokenizer,
-                max_length,
-            ),
+        lambda examples: _tokenize_and_mask(
+            examples,
+            tokenizer,
+            max_length,
+        ),
         batched=True,
         desc="Tokenizing",
     )
 
     logger.info(
-        "Tokenization complete."
+        "Tokenization complete — examples: %d | EOS appended: %d | "
+        "truncated: %d | no response marker: %d | "
+        "boundary-straddling tokens: %d",
+        _STATS["examples"],
+        _STATS["eos_added"],
+        _STATS["truncated"],
+        _STATS["no_marker"],
+        _STATS["boundary_straddle"],
     )
+
+    if _STATS["no_marker"] or _STATS["boundary_straddle"]:
+        logger.warning(
+            "Some examples have no response marker or a token that spans "
+            "the prompt/response boundary. Inspect them before trusting "
+            "the loss values."
+        )
 
     return tokenized_dataset

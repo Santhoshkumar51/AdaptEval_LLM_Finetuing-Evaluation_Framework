@@ -23,27 +23,33 @@ import re
 import time
 from collections import Counter
 from typing import Any, Dict, List, Optional
-
+from datetime import datetime, timezone
 import numpy as np
 import torch
 from datasets import Dataset
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from src.analysis import summarise_metrics
-
+from src.tokenize_dataset import RESPONSE_MARKER, encode_example
 
 logger = logging.getLogger(__name__)
 
 
+# Default output folder. The pipeline passes a job-specific folder
+# (outputs/<job_id>/) so runs never overwrite each other.
 OUTPUT_DIR = "outputs/"
-METRICS_FILE = "outputs/eval_metrics.json"
-PREDICTIONS_FILE = "outputs/sample_predictions.jsonl"
-PER_SAMPLE_FILE = "outputs/per_sample_scores.jsonl"
+
+METRICS_FILENAME = "eval_metrics.json"
+PREDICTIONS_FILENAME = "sample_predictions.jsonl"
+PER_SAMPLE_FILENAME = "per_sample_scores.jsonl"
+
+MAX_SEQ_LENGTH = 512        # same limit as training
+MIN_RESPONSE_TOKENS = 16    # examples whose prompt leaves less room are skipped
 
 MAX_NEW_TOKENS = 128
 NUM_SAMPLE_OUTPUTS = 5
 
-RESPONSE_DELIMITER = "### Response:"
+# RESPONSE_DELIMITER = "### Response:"
 
 
 # =============================================================================
@@ -85,49 +91,102 @@ def _generate_response(
 # Perplexity
 # =============================================================================
 
-def _per_sample_perplexity(
+def _response_perplexity(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizer,
     texts: List[str],
-) -> List[float]:
+    max_length: int = MAX_SEQ_LENGTH,
+):
+    """
+    Response-only perplexity, conditioned on the instruction.
+
+    Uses the same tokenization and masking as training (encode_example).
+    Returns (per_sample, corpus, total_response_tokens):
+
+        per_sample  exp(mean response-token NLL) for each example
+        corpus      exp(total response NLL / total response tokens)
+    """
 
     model.eval()
 
-    perplexities = []
+    per_sample: List[float] = []
+
+    total_nll = 0.0
+    total_tokens = 0
 
     for text in texts:
 
-        encodings = tokenizer(
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=512,
-        ).to(model.device)
+        encoded = encode_example(text, tokenizer, max_length)
+
+        n_tokens = encoded["response_tokens"]
+
+        if n_tokens == 0:
+            raise ValueError(
+                "Example has no response tokens; filter it first."
+            )
+
+        input_ids = torch.tensor(
+            [encoded["input_ids"]],
+            device=model.device,
+        )
+
+        labels = torch.tensor(
+            [encoded["labels"]],
+            device=model.device,
+        )
 
         with torch.no_grad():
 
-            outputs = model(
-                **encodings,
-                labels=encodings["input_ids"],
-            )
+            # HF returns the mean NLL over the non-masked target tokens.
+            loss = model(
+                input_ids=input_ids,
+                labels=labels,
+            ).loss.item()
 
-            perplexities.append(
-                torch.exp(outputs.loss).item()
-            )
+        per_sample.append(float(np.exp(loss)))
 
-    return perplexities
+        total_nll += loss * n_tokens
+        total_tokens += n_tokens
+
+    corpus = (
+        float(np.exp(total_nll / total_tokens))
+        if total_tokens
+        else 0.0
+    )
+
+    return per_sample, corpus, total_tokens
 
 
-def _compute_perplexity(
-    model: PreTrainedModel,
+def _drop_long_prompts(
+    test_texts: List[str],
     tokenizer: PreTrainedTokenizer,
-    texts: List[str],
-) -> float:
-    """Aggregate perplexity (mean of the per-sample values) — unchanged."""
+    max_length: int = MAX_SEQ_LENGTH,
+) -> List[str]:
+    """
+    Remove examples whose prompt leaves no room for an answer within
+    max_length tokens (generation would cut off the response marker and
+    perplexity would have no response tokens).
+    """
 
-    perplexities = _per_sample_perplexity(model, tokenizer, texts)
+    kept = []
 
-    return float(np.mean(perplexities)) if perplexities else 0.0
+    for text in test_texts:
+
+        prompt, _ = _split_prompt_and_reference(text)
+
+        prompt_tokens = len(tokenizer(prompt)["input_ids"])
+
+        if prompt_tokens <= max_length - MIN_RESPONSE_TOKENS:
+            kept.append(text)
+
+    if len(kept) < len(test_texts):
+        logger.warning(
+            "Skipped %d of %d test examples whose prompt is too long.",
+            len(test_texts) - len(kept),
+            len(test_texts),
+        )
+
+    return kept
 
 
 # =============================================================================
@@ -278,16 +337,12 @@ def compute_bertscore(
 
 def _split_prompt_and_reference(text: str):
 
-    if RESPONSE_DELIMITER not in text:
+    if RESPONSE_MARKER not in text:
         return text, ""
 
-    split_at = text.index(RESPONSE_DELIMITER)
+    split_at = text.index(RESPONSE_MARKER) + len(RESPONSE_MARKER)
 
-    prompt = text[: split_at + len(RESPONSE_DELIMITER)]
-
-    reference = text[split_at + len(RESPONSE_DELIMITER):].strip()
-
-    return prompt, reference
+    return text[:split_at], text[split_at:].strip()
 
 
 # =============================================================================
@@ -323,7 +378,10 @@ def evaluate_single_model(
     if "text" not in test_dataset.column_names:
         raise ValueError("test_dataset must contain a 'text' column.")
 
-    test_texts = test_dataset["text"]
+    test_texts = _drop_long_prompts(
+        list(test_dataset["text"]),
+        tokenizer,
+    )
 
     if not test_texts:
         raise ValueError("test_dataset is empty.")
@@ -383,14 +441,10 @@ def evaluate_single_model(
 
     logger.info("Computing %s perplexity...", model_label)
 
-    perplexity_scores = _per_sample_perplexity(
+    perplexity_scores, perplexity, response_tokens = _response_perplexity(
         model,
         tokenizer,
         test_texts,
-    )
-
-    perplexity = (
-        float(np.mean(perplexity_scores)) if perplexity_scores else 0.0
     )
 
     def r4(values):
@@ -399,6 +453,8 @@ def evaluate_single_model(
     return {
         "rouge_l": round(rouge_l, 4),
         "perplexity": round(perplexity, 4),
+        "response_tokens": response_tokens,
+        "num_examples": len(test_texts),
         "rouge_1": round(float(np.mean(rouge_1_scores)), 4),
         "rouge_2": round(float(np.mean(rouge_2_scores)), 4),
         "avg_latency_s": round(float(np.mean(latencies)), 3),
@@ -453,38 +509,61 @@ def build_sample_comparisons(
 def save_evaluation_results(
     baseline_result: Dict[str, Any],
     finetuned_result: Dict[str, Any],
+    output_dir: str = OUTPUT_DIR,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """
+    Save metrics, sample predictions and per-sample scores.
+
+    output_dir should be job-specific (outputs/<job_id>/). metadata (model
+    ID, seed, configuration, ...) is stored next to the metrics together
+    with an evaluation timestamp.
+    """
 
     metrics = summarise_metrics(baseline_result, finetuned_result)
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(output_dir, exist_ok=True)
 
-    with open(METRICS_FILE, "w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
+    metrics_file = os.path.join(output_dir, METRICS_FILENAME)
+    predictions_file = os.path.join(output_dir, PREDICTIONS_FILENAME)
+    per_sample_file = os.path.join(output_dir, PER_SAMPLE_FILENAME)
 
-    logger.info("Metrics saved → %s", METRICS_FILE)
+    saved = dict(metrics)
 
-    samples = build_sample_comparisons(
-        baseline_result,
-        finetuned_result,
-    )
+    saved["metadata"] = {
+        **(metadata or {}),
+        "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "num_test_examples": baseline_result.get("num_examples"),
+        "response_tokens": {
+            "baseline": baseline_result.get("response_tokens"),
+            "finetuned": finetuned_result.get("response_tokens"),
+        },
+        "perplexity_definition": (
+            "exp(total response-token NLL / number of response tokens), "
+            "conditioned on the instruction"
+        ),
+    }
 
-    with open(PREDICTIONS_FILE, "w", encoding="utf-8") as f:
+    with open(metrics_file, "w", encoding="utf-8") as f:
+        json.dump(saved, f, indent=2, default=str)
+
+    logger.info("Metrics saved → %s", metrics_file)
+
+    samples = build_sample_comparisons(baseline_result, finetuned_result)
+
+    with open(predictions_file, "w", encoding="utf-8") as f:
         for sample in samples:
             f.write(json.dumps(sample) + "\n")
 
-    logger.info("Sample predictions saved → %s", PREDICTIONS_FILE)
+    logger.info("Sample predictions saved → %s", predictions_file)
 
-    # Per-sample scores for every test example (useful for the paper).
     base_ps = baseline_result.get("per_sample", {})
     tuned_ps = finetuned_result.get("per_sample", {})
 
     def pick(ps, i):
-        return {
-            k: v[i] for k, v in ps.items() if v and i < len(v)
-        }
+        return {k: v[i] for k, v in ps.items() if v and i < len(v)}
 
-    with open(PER_SAMPLE_FILE, "w", encoding="utf-8") as f:
+    with open(per_sample_file, "w", encoding="utf-8") as f:
         for i in range(len(baseline_result["prompts"])):
             f.write(
                 json.dumps(
@@ -497,7 +576,7 @@ def save_evaluation_results(
                 + "\n"
             )
 
-    logger.info("Per-sample scores saved → %s", PER_SAMPLE_FILE)
+    logger.info("Per-sample scores saved → %s", per_sample_file)
 
     logger.info(
         "Evaluation complete — "

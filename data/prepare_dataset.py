@@ -18,6 +18,8 @@ import os
 import csv
 import math
 import yaml
+import re 
+import unicodedata
 
 
 RAW_FILE = "data/raw/domain_qa_raw.csv"
@@ -29,6 +31,8 @@ SPLIT_RATIOS = {
     "val": 0.1,
     "test": 0.1
 }
+# Facts about the dataset, saved to dataset_report.json for the paper.
+REPORT = {}
 
 PROMPT_TEMPLATE = """### Instruction:
 {instruction}
@@ -299,6 +303,12 @@ def clean_data(data, columns):
     print(f"  Duplicate records removed: {duplicate_count}")
     print(f"  Valid unique records   : {len(cleaned)}")
 
+    REPORT.update(
+        original_records=len(data),
+        invalid_records_removed=invalid_count,
+        exact_duplicates_removed=duplicate_count,
+        usable_records=len(cleaned),
+    )
     if not cleaned:
         raise ValueError(
             "No valid records remain after data cleaning."
@@ -306,6 +316,14 @@ def clean_data(data, columns):
 
     return cleaned
 
+def normalize_question(text: str) -> str:
+    """Unicode-normalized, lower-cased, punctuation removed, whitespace collapsed."""
+
+    text = unicodedata.normalize("NFKC", str(text)).lower()
+
+    text = re.sub(r"[^\w\s]", " ", text)
+
+    return " ".join(text.split())
 
 def format_example(example: dict, columns: dict) -> dict:
     """Convert one raw example into the canonical training format."""
@@ -348,7 +366,9 @@ def format_example(example: dict, columns: dict) -> dict:
         "text": PROMPT_TEMPLATE.format(
             instruction=instruction,
             response=answer
-        )
+        ),
+        # Used only for leakage-safe splitting.
+        "question_key": normalize_question(question)
     }
 
     # Preserve category as metadata if available.
@@ -575,36 +595,200 @@ def sample_data(data, columns, max_samples=5000):
 
 def split_data(data: list, ratios: dict) -> dict:
     """
-    Reproducibly split data into train/validation/test sets.
+    Reproducible train/validation/test split without exact question leakage.
+
+    Rows with the same normalized question are kept in the same split.
+    Groups are distributed approximately according to the requested ratios,
+    with category-aware allocation where category metadata is available.
     """
 
+    names = ["train", "val", "test"]
+
     if not data:
-        raise ValueError(
-            "Cannot split an empty dataset."
+        raise ValueError("Cannot split an empty dataset.")
+
+    if set(ratios) != set(names):
+        raise ValueError("ratios must contain train, val, and test.")
+
+    if any(not isinstance(ratios[name], (int, float)) or ratios[name] <= 0
+           for name in names):
+        raise ValueError("All split ratios must be positive numbers.")
+
+    if not math.isclose(sum(ratios.values()), 1.0, rel_tol=1e-6):
+        raise ValueError("Split ratios must sum to 1.0.")
+
+    # Group identical normalized questions before assigning any split.
+    groups = {}
+
+    for example in data:
+        key = (
+            example.get("question_key")
+            or normalize_question(example["text"])
         )
 
-    data = list(data)
+        if not key:
+            raise ValueError(
+                "A question became empty after normalization; "
+                "inspect the source data before splitting."
+            )
+
+        groups.setdefault(key, []).append(example)
+
+    # Assign each question group to the category of its first row.
+    # This avoids splitting the same question even if its category differs.
+    by_category = {}
+
+    for members in groups.values():
+        category = members[0].get("category") or "unknown"
+        by_category.setdefault(category, []).append(members)
 
     rng = random.Random(RANDOM_SEED)
+    assigned = {name: [] for name in names}
 
-    rng.shuffle(data)
+    for category in sorted(by_category):
+        category_groups = by_category[category]
+        rng.shuffle(category_groups)
+        category_groups.sort(key=len, reverse=True)
 
-    n = len(data)
+        total_rows = sum(len(group) for group in category_groups)
+        counts = {name: 0 for name in names}
 
-    train_end = int(
-        n * ratios["train"]
-    )
+        for group in category_groups:
+            target = max(
+                names,
+                key=lambda name: ratios[name] * total_rows - counts[name]
+            )
+            assigned[target].append(group)
+            counts[target] += len(group)
 
-    val_end = (
-        train_end
-        + int(n * ratios["val"])
-    )
+    # Ensure validation and test are non-empty when at least three
+    # distinct question groups exist. This may slightly alter category ratios.
+    if len(groups) >= 3:
+        for name in ("val", "test"):
+            if not assigned[name]:
+                donor = max(
+                    ("train", "val", "test"),
+                    key=lambda split_name: len(assigned[split_name])
+                )
+                if len(assigned[donor]) > 1:
+                    smallest_group = min(assigned[donor], key=len)
+                    assigned[donor].remove(smallest_group)
+                    assigned[name].append(smallest_group)
 
-    return {
-        "train": data[:train_end],
-        "val": data[train_end:val_end],
-        "test": data[val_end:]
+    splits = {}
+
+    for name in names:
+        rows = [row for group in assigned[name] for row in group]
+        rng.shuffle(rows)
+        splits[name] = rows
+
+    # Verify that no normalized question occurs in multiple splits.
+    keys = {
+        name: {
+            row.get("question_key") or normalize_question(row["text"])
+            for row in rows
+        }
+        for name, rows in splits.items()
     }
+
+    for first, second in (
+        ("train", "val"),
+        ("train", "test"),
+        ("val", "test")
+    ):
+        overlap = keys[first] & keys[second]
+        if overlap:
+            raise AssertionError(
+                f"{len(overlap)} questions appear in both "
+                f"{first} and {second}."
+            )
+
+    if len(groups) >= 3 and any(not splits[name] for name in names):
+        raise ValueError(
+            "Could not create non-empty train/validation/test splits. "
+            "Check the number and sizes of unique-question groups."
+        )
+
+    REPORT["unique_questions"] = len(groups)
+    REPORT["questions_shared_between_splits"] = 0
+
+    return splits
+
+
+def category_distribution(splits: dict) -> dict:
+    """Return the number of rows per category in each split."""
+
+    distribution = {}
+
+    for name, rows in splits.items():
+        counts = {}
+
+        for row in rows:
+            category = row.get("category") or "unknown"
+            counts[category] = counts.get(category, 0) + 1
+
+        distribution[name] = dict(sorted(counts.items()))
+
+    return distribution
+
+
+def near_duplicate_report(splits: dict, threshold: float = 0.9) -> dict:
+    """
+    Report validation/test questions with TF-IDF cosine similarity
+    >= threshold to a training question.
+
+    This reports possible paraphrase-level overlap; it does not remove rows.
+    The vectorizer is fitted on training questions only.
+    """
+
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+    except ImportError:
+        return {"skipped": "scikit-learn is not installed"}
+
+    def questions(rows):
+        return [
+            row.get("question_key") or normalize_question(row["text"])
+            for row in rows
+        ]
+
+    train_questions = questions(splits["train"])
+
+    if not train_questions:
+        return {"skipped": "empty training split"}
+
+    # Fit only on training data to avoid using validation/test vocabulary.
+    try:
+        vectorizer = TfidfVectorizer()
+        train_matrix = vectorizer.fit_transform(train_questions)
+    except ValueError as exc:
+        return {"skipped": f"could not vectorize training questions: {exc}"}
+
+    report = {"threshold": threshold}
+
+    for name in ("val", "test"):
+        other_questions = questions(splits[name])
+
+        if not other_questions:
+            report[name] = {
+                "questions": 0,
+                "near_duplicates": 0
+            }
+            continue
+
+        other_matrix = vectorizer.transform(other_questions)
+        similarities = other_matrix @ train_matrix.T
+        best_similarity = similarities.max(axis=1).toarray().ravel()
+
+        report[name] = {
+            "questions": len(other_questions),
+            "near_duplicates": int(
+                (best_similarity >= threshold).sum()
+            )
+        }
+
+    return report
+
 
 
 def save_split(split: list, filename: str):
@@ -642,6 +826,8 @@ def save_split(split: list, filename: str):
 
 
 def main():
+    REPORT.clear()
+
     print("Loading dataset...")
 
     raw_data = load_raw_data()
@@ -685,6 +871,8 @@ def main():
         f"\nUsing {len(raw_data)} valid examples "
         f"for fine-tuning."
     )
+
+    REPORT["selected_records"] = len(raw_data)
 
     # --------------------------------------------------------------
     # Convert raw examples to training format.
@@ -751,6 +939,19 @@ def main():
         f"  Test: {len(splits['test'])}"
     )
 
+    REPORT["split_counts"] = {
+        name: len(rows) for name, rows in splits.items()
+    }
+    REPORT["category_distribution"] = category_distribution(splits)
+    REPORT["near_duplicate_check"] = near_duplicate_report(splits)
+    REPORT["split_seed"] = RANDOM_SEED
+    REPORT["split_ratios"] = SPLIT_RATIOS
+
+    print(
+        f"  Near-duplicate check: "
+        f"{REPORT['near_duplicate_check']}"
+    )
+
     # --------------------------------------------------------------
     # Save the splits.
     # --------------------------------------------------------------
@@ -760,6 +961,15 @@ def main():
             split_examples,
             f"{split_name}.jsonl"
         )
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    with open(
+        os.path.join(OUTPUT_DIR, "dataset_report.json"),
+        "w",
+        encoding="utf-8"
+    ) as f:
+        json.dump(REPORT, f, indent=2, ensure_ascii=False)
 
     print(
         "\nDataset preparation complete."

@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import time
 from typing import Any, Dict, List
 
@@ -38,7 +39,9 @@ ADAPTER_BASE = "adapters"
 
 # True  → safe on any laptop, no GPU required, returns realistic dummy results
 # False → real QLoRA pipeline, requires CUDA GPU
-TEST_MODE = True
+#
+# Start backend with ADAPTEVAL_TEST_MODE=false for a real experiment.
+TEST_MODE = os.getenv("ADAPTEVAL_TEST_MODE", "true").strip().lower() != "false"
 
 
 # =============================================================================
@@ -231,16 +234,19 @@ def _build_dummy_evaluation(n: int = 50, seed: int = 7):
     ]
 
     prompts = [
-        f"### Instruction:\n{q}\n\n### Response:" for q in questions
+        f"### Instruction:\n{q}\n\n### Response:\n" for q in questions
     ]
+
     references = [
         f"Reference answer {i + 1}: a concise, accurate, domain-specific reply."
         for i in range(n)
     ]
+
     base_preds = [
         f"Baseline answer {i + 1}: a generic, loosely related reply."
         for i in range(n)
     ]
+
     tuned_preds = [
         f"Fine-tuned answer {i + 1}: a focused reply that closely follows the reference."
         for i in range(n)
@@ -267,8 +273,13 @@ def _build_dummy_evaluation(n: int = 50, seed: int = 7):
             },
         }
 
-    baseline_result = make(base_preds, base_l, base_1, base_2, base_ppl, base_bs, 2.41)
-    finetuned_result = make(tuned_preds, tuned_l, tuned_1, tuned_2, tuned_ppl, tuned_bs, 2.46)
+    baseline_result = make(
+        base_preds, base_l, base_1, base_2, base_ppl, base_bs, 2.41
+    )
+
+    finetuned_result = make(
+        tuned_preds, tuned_l, tuned_1, tuned_2, tuned_ppl, tuned_bs, 2.46
+    )
 
     metrics = summarise_metrics(baseline_result, finetuned_result)
     analysis = build_analysis(baseline_result, finetuned_result)
@@ -300,7 +311,9 @@ def _dummy_step_history() -> List[Dict[str, Any]]:
         row = {
             "step": step,
             "epoch": round(step / 40, 3),
-            "train_loss": round(float(0.95 + 0.95 * decay + rng.normal(0, 0.02)), 4),
+            "train_loss": round(
+                float(0.95 + 0.95 * decay + rng.normal(0, 0.02)), 4
+            ),
             "eval_loss": None,
         }
 
@@ -469,7 +482,7 @@ def run_pipeline(
         queued → preparing → training → evaluating → complete
 
     Evaluation is performed sequentially to prevent multiple
-    7B models from occupying the 8 GB GPU simultaneously.
+    7B models from occupying the GPU simultaneously.
     """
 
     # ── Test mode shortcut ─────────────────────────────────────────────
@@ -494,11 +507,13 @@ def run_pipeline(
     from src.tokenize_dataset import tokenize_dataset
     from src.inject_lora import inject_lora_adapters
     from src.train import run_training
+
     from src.evaluate import (
         compute_bertscore,
         evaluate_single_model,
         save_evaluation_results,
     )
+
     from src.merge_adapter import merge_and_save
 
     start_time = time.time()
@@ -541,7 +556,7 @@ def run_pipeline(
             load_in_4bit=model_cfg.get("load_in_4bit", True),
         )
 
-        # ── Tokenize dataset ───────────────────────────────────────────
+        # ── Tokenize dataset ──────────────────────────────────────────
 
         tokenized = tokenize_dataset(
             train_file=training_cfg["train_file"],
@@ -670,10 +685,7 @@ def run_pipeline(
 
         trained_pct = 100.0 * trainable / total if total > 0 else 0.0
 
-        # ── Release training model ────────────────────────────────────
-        #
-        # Critical for the RTX 4060 8 GB GPU: release the trained model
-        # before loading the baseline model.
+        # ── Release training model ─────────────────────────────────────
 
         logger.info(
             "Releasing fine-tuned model from GPU before baseline evaluation..."
@@ -727,7 +739,7 @@ def run_pipeline(
         # FINE-TUNED MODEL EVALUATION
         #
         # Load the base model again and attach the saved LoRA adapter.
-        # Only one 7B model is present on the GPU.
+        # Only one model is present on the GPU.
         # ==============================================================
 
         logger.info("Loading base model for fine-tuned evaluation...")
@@ -756,7 +768,7 @@ def run_pipeline(
 
         logger.info("Fine-tuned evaluation complete.")
 
-        # Release evaluation model BEFORE BERTScore (needs the GPU).
+        # Release evaluation model BEFORE BERTScore.
 
         del finetuned_eval_model
         del finetuned_base_model
@@ -786,10 +798,34 @@ def run_pipeline(
 
         # ── Combine evaluation results + analysis ──────────────────────
 
+        eval_dir = os.path.join("outputs", job_id)
+        os.makedirs(eval_dir, exist_ok=True)
+
         metrics = save_evaluation_results(
             baseline_result=baseline_result,
             finetuned_result=finetuned_result,
+            output_dir=eval_dir,
+            metadata={
+                "job_id": job_id,
+                "model_id": model_id,
+                "dataset_file": os.path.basename(data_file_path),
+                "split_seed": prep_module.RANDOM_SEED,
+                "split_ratios": prep_module.SPLIT_RATIOS,
+                "dataset_stats": dataset_stats,
+                "lora_config": lora_cfg,
+                "training_config": {
+                    k: v
+                    for k, v in training_cfg.items()
+                    if not k.endswith("_file") and k != "output_dir"
+                },
+                "load_in_4bit": model_cfg.get("load_in_4bit", True),
+            },
         )
+
+        dataset_report = os.path.join(processed_dir, "dataset_report.json")
+
+        if os.path.exists(dataset_report):
+            shutil.copy(dataset_report, eval_dir)
 
         analysis = build_analysis(baseline_result, finetuned_result)
 
@@ -807,7 +843,7 @@ def run_pipeline(
 
         samples = []
 
-        preds_file = "outputs/sample_predictions.jsonl"
+        preds_file = os.path.join(eval_dir, "sample_predictions.jsonl")
 
         if os.path.exists(preds_file):
 
@@ -816,7 +852,7 @@ def run_pipeline(
                     json.loads(line) for line in f if line.strip()
                 ]
 
-        # ── Stage 4: COMPLETE ─────────────────────────────────────────
+        # ── Stage 4: COMPLETE ──────────────────────────────────────────
 
         _set_status(
             job_store,
