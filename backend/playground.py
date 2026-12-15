@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from typing import Any, Dict, Optional
+import re
 
 import yaml
 
@@ -183,6 +184,7 @@ def _generate(model, tokenizer, prompt: str, max_new_tokens: int):
         skip_special_tokens=True,
     ).strip()
 
+    text = re.split(r"###\s*(?:Instruction|Response)", text)[0].strip()
     return text, elapsed
 
 

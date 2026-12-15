@@ -174,6 +174,59 @@ def paired_bootstrap_ci(
     }
 
 
+def paired_bootstrap_corpus_perplexity_ci(
+    baseline_nll: Sequence[float],
+    baseline_tokens: Sequence[int],
+    finetuned_nll: Sequence[float],
+    finetuned_tokens: Sequence[int],
+    n_boot: int = BOOTSTRAP_SAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """
+    Paired bootstrap 95% CI for the reduction in CORPUS perplexity
+    (baseline - fine-tuned), where corpus perplexity is
+
+        exp(total response NLL / total response tokens)
+
+    This is the same quantity as the headline perplexity, so the interval
+    brackets the headline difference. Examples are resampled in pairs.
+    """
+
+    b_nll = np.asarray(baseline_nll, dtype=float)
+    b_tok = np.asarray(baseline_tokens, dtype=float)
+    f_nll = np.asarray(finetuned_nll, dtype=float)
+    f_tok = np.asarray(finetuned_tokens, dtype=float)
+
+    n = len(b_nll)
+
+    if n == 0 or n != len(f_nll):
+        return {
+            "mean_delta": 0.0, "ci_low": 0.0, "ci_high": 0.0,
+            "significant": False, "n": 0,
+        }
+
+    observed = float(
+        np.exp(b_nll.sum() / b_tok.sum())
+        - np.exp(f_nll.sum() / f_tok.sum())
+    )
+
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_boot, n))
+
+    base_boot = np.exp(b_nll[idx].sum(axis=1) / b_tok[idx].sum(axis=1))
+    tuned_boot = np.exp(f_nll[idx].sum(axis=1) / f_tok[idx].sum(axis=1))
+
+    low, high = np.percentile(base_boot - tuned_boot, [2.5, 97.5])
+
+    return {
+        "mean_delta": round(observed, 4),
+        "ci_low": round(float(low), 4),
+        "ci_high": round(float(high), 4),
+        "significant": bool(low > 0 or high < 0),
+        "n": int(n),
+    }
+
+
 # ── Best / worst examples ─────────────────────────────────────────────────────
 
 def _clip(text: Optional[str], limit: int = EXAMPLE_TEXT_LIMIT) -> str:
@@ -240,6 +293,14 @@ def build_analysis(
             b["perplexity"], f["perplexity"], higher_is_better=False
         ),
     }
+
+    # Perplexity: bootstrap the corpus value (the headline number) when the
+    # per-example NLL sums are available.
+    if b.get("response_nll") and f.get("response_nll"):
+        cis["perplexity"] = paired_bootstrap_corpus_perplexity_ci(
+            b["response_nll"], b["response_tokens"],
+            f["response_nll"], f["response_tokens"],
+        )
 
     bb, ff = b.get("bertscore_f1"), f.get("bertscore_f1")
 

@@ -5,15 +5,15 @@ Evaluation is performed one model at a time so that low-VRAM GPUs do not
 need to keep both the baseline and fine-tuned models in memory simultaneously.
 
 Metrics:
-    ROUGE-L F1   (aggregate, unchanged)
-    Perplexity   (aggregate, unchanged)
-    ROUGE-1 / ROUGE-2 F1, per-sample scores, average generation latency
+    ROUGE-1 / ROUGE-2 / ROUGE-L F1 (aggregate and per sample)
+    Response-only perplexity       (token-weighted over the whole test set)
+    Average generation latency
     BERTScore F1 (optional, computed by the pipeline after models are released)
 
-Outputs:
-    outputs/eval_metrics.json
-    outputs/sample_predictions.jsonl
-    outputs/per_sample_scores.jsonl
+Outputs (one folder per job, outputs/<job_id>/):
+    eval_metrics.json
+    sample_predictions.jsonl
+    per_sample_scores.jsonl
 """
 
 import json
@@ -22,8 +22,9 @@ import os
 import re
 import time
 from collections import Counter
-from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
 import numpy as np
 import torch
 from datasets import Dataset
@@ -31,6 +32,7 @@ from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from src.analysis import summarise_metrics
 from src.tokenize_dataset import RESPONSE_MARKER, encode_example
+
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +48,8 @@ PER_SAMPLE_FILENAME = "per_sample_scores.jsonl"
 MAX_SEQ_LENGTH = 512        # same limit as training
 MIN_RESPONSE_TOKENS = 16    # examples whose prompt leaves less room are skipped
 
-MAX_NEW_TOKENS = 128
+MAX_NEW_TOKENS = 256
 NUM_SAMPLE_OUTPUTS = 5
-
-# RESPONSE_DELIMITER = "### Response:"
 
 
 # =============================================================================
@@ -81,10 +81,13 @@ def _generate_response(
 
     generated_ids = output_ids[0][inputs["input_ids"].shape[1]:]
 
-    return tokenizer.decode(
+    text = tokenizer.decode(
         generated_ids,
         skip_special_tokens=True,
     ).strip()
+
+    # Stop at the first invented "### Instruction / ### Response" turn.
+    return re.split(r"###\s*(?:Instruction|Response)", text)[0].strip()
 
 
 # =============================================================================
@@ -101,15 +104,19 @@ def _response_perplexity(
     Response-only perplexity, conditioned on the instruction.
 
     Uses the same tokenization and masking as training (encode_example).
-    Returns (per_sample, corpus, total_response_tokens):
+    Returns (per_sample, corpus, total_response_tokens, details):
 
         per_sample  exp(mean response-token NLL) for each example
         corpus      exp(total response NLL / total response tokens)
+        details     per-example response NLL sums and token counts, used
+                    for a confidence interval on the corpus perplexity
     """
 
     model.eval()
 
     per_sample: List[float] = []
+    nll_sums: List[float] = []
+    token_counts: List[int] = []
 
     total_nll = 0.0
     total_tokens = 0
@@ -144,6 +151,8 @@ def _response_perplexity(
             ).loss.item()
 
         per_sample.append(float(np.exp(loss)))
+        nll_sums.append(float(loss * n_tokens))
+        token_counts.append(int(n_tokens))
 
         total_nll += loss * n_tokens
         total_tokens += n_tokens
@@ -154,7 +163,12 @@ def _response_perplexity(
         else 0.0
     )
 
-    return per_sample, corpus, total_tokens
+    details = {
+        "response_nll": nll_sums,
+        "response_tokens": token_counts,
+    }
+
+    return per_sample, corpus, total_tokens, details
 
 
 def _drop_long_prompts(
@@ -277,7 +291,7 @@ def _compute_rouge_l(
     predictions: List[str],
     references: List[str],
 ) -> float:
-    """Aggregate ROUGE-L — unchanged, so paper numbers stay the same."""
+    """Aggregate ROUGE-L (mean of the per-sample F1 scores)."""
 
     if not predictions or not references:
         return 0.0
@@ -336,6 +350,12 @@ def compute_bertscore(
 # =============================================================================
 
 def _split_prompt_and_reference(text: str):
+    """
+    Split a formatted example at the response marker.
+
+    The prompt ends with "### Response:\\n", exactly as in training, so the
+    model is evaluated on the same boundary it was trained on.
+    """
 
     if RESPONSE_MARKER not in text:
         return text, ""
@@ -360,17 +380,20 @@ def evaluate_single_model(
 
     Returns:
         {
-            "rouge_l": float,            # aggregate (unchanged)
-            "perplexity": float,         # aggregate (unchanged)
+            "rouge_l": float,
             "rouge_1": float,
             "rouge_2": float,
+            "perplexity": float,         # response-only, token-weighted
+            "response_tokens": int,
+            "num_examples": int,
             "avg_latency_s": float,
             "predictions": [...],
             "references": [...],
             "prompts": [...],
             "per_sample": {
                 "rouge_1": [...], "rouge_2": [...], "rouge_l": [...],
-                "perplexity": [...]
+                "perplexity": [...],
+                "response_nll": [...], "response_tokens": [...]
             }
         }
     """
@@ -441,7 +464,12 @@ def evaluate_single_model(
 
     logger.info("Computing %s perplexity...", model_label)
 
-    perplexity_scores, perplexity, response_tokens = _response_perplexity(
+    (
+        perplexity_scores,
+        perplexity,
+        response_tokens,
+        ppl_details,
+    ) = _response_perplexity(
         model,
         tokenizer,
         test_texts,
@@ -466,6 +494,8 @@ def evaluate_single_model(
             "rouge_2": r4(rouge_2_scores),
             "rouge_l": r4(rouge_l_scores),
             "perplexity": r4(perplexity_scores),
+            "response_nll": r4(ppl_details["response_nll"]),
+            "response_tokens": ppl_details["response_tokens"],
         },
     }
 
@@ -534,6 +564,7 @@ def save_evaluation_results(
         **(metadata or {}),
         "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
         "num_test_examples": baseline_result.get("num_examples"),
+        "max_new_tokens": MAX_NEW_TOKENS,
         "response_tokens": {
             "baseline": baseline_result.get("response_tokens"),
             "finetuned": finetuned_result.get("response_tokens"),

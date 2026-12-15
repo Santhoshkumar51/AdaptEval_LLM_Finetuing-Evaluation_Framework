@@ -46,9 +46,10 @@ export default function LossChart({ stepHistory = [], lossHistory = [] }) {
           <XAxis
             dataKey={xKey}
             type={useSteps ? "number" : "category"}
-            domain={useSteps ? ["dataMin", "dataMax"] : undefined}
+            domain={useSteps ? [0, "dataMax"] : undefined}
             allowDecimals={false}
             tick={{ fill: "#8b9ab8", fontSize: 11 }}
+            tickCount={7}
             axisLine={false}
             tickLine={false}
             label={{

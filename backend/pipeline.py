@@ -40,8 +40,9 @@ ADAPTER_BASE = "adapters"
 # True  → safe on any laptop, no GPU required, returns realistic dummy results
 # False → real QLoRA pipeline, requires CUDA GPU
 #
-# Start backend with ADAPTEVAL_TEST_MODE=false for a real experiment.
-TEST_MODE = os.getenv("ADAPTEVAL_TEST_MODE", "true").strip().lower() != "false"
+# Never use test-mode numbers in the paper.
+TEST_MODE = False
+# TEST_MODE = os.getenv("ADAPTEVAL_TEST_MODE", "true").strip().lower() != "false"
 
 
 # =============================================================================
@@ -677,11 +678,16 @@ def run_pipeline(
 
         # ── Trainable parameter percentage ─────────────────────────────
 
-        trainable = sum(
-            p.numel() for p in finetuned_model.parameters() if p.requires_grad
-        )
+        trainable = 0
+        total = 0
 
-        total = sum(p.numel() for p in finetuned_model.parameters())
+        for p in finetuned_model.parameters():
+            count = p.numel()
+            if p.__class__.__name__ == "Params4bit":
+                count *= 2      # 4-bit weights are stored packed, two per element
+            total += count
+            if p.requires_grad:
+                trainable += count
 
         trained_pct = 100.0 * trainable / total if total > 0 else 0.0
 
@@ -822,6 +828,8 @@ def run_pipeline(
             },
         )
 
+        # Keep the dataset facts (counts, category distribution, leakage
+        # check) next to the metrics of this run.
         dataset_report = os.path.join(processed_dir, "dataset_report.json")
 
         if os.path.exists(dataset_report):
