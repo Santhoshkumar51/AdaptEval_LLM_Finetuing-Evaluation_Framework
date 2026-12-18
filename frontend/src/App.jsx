@@ -1,22 +1,44 @@
+
 import { useState } from "react";
 import HomePage from "./pages/HomePage";
 import TrainingPage from "./pages/TrainingPage";
 import ResultsPage from "./pages/ResultsPage";
 
-/*
-  App manages global navigation state.
-  Three screens: home → training → results.
-  No router library needed — three-screen linear flow.
-*/
+const STORAGE_KEY = "adapteval_active_job";
+
+function getSavedJob() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+
+    if (saved?.jobId && saved?.modelId) {
+      return saved;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [screen, setScreen] = useState("home");  // "home" | "training" | "results"
-  const [jobId, setJobId]   = useState(null);
+  const [savedJob, setSavedJob] = useState(getSavedJob);
+
+  const [screen, setScreen] = useState(
+    savedJob ? "training" : "home"
+  );
+
   const [results, setResults] = useState(null);
-  const [modelId, setModelId] = useState(null);
 
   function goToTraining(id, model) {
-    setJobId(id);
-    setModelId(model);
+    const job = {
+      jobId: id,
+      modelId: model,
+    };
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(job));
+
+    setSavedJob(job);
+    setResults(null);
     setScreen("training");
   }
 
@@ -26,22 +48,30 @@ export default function App() {
   }
 
   function reset() {
-    setScreen("home");
-    setJobId(null);
+    localStorage.removeItem(STORAGE_KEY);
+
+    setSavedJob(null);
     setResults(null);
-    setModelId(null);
+    setScreen("home");
   }
 
   return (
     <div className="app-shell">
-      {/* ── Top bar ── */}
       <header className="topbar">
         <span className="topbar-logo">AdaptEval</span>
-        <span className="topbar-sub">LoRA Fine-Tuning Platform</span>
+
+        <span className="topbar-sub">
+          LoRA Fine-Tuning Platform
+        </span>
+
         {screen !== "home" && (
           <button
             className="btn btn-outline"
-            style={{ marginLeft: "auto", padding: "5px 14px", fontSize: 12 }}
+            style={{
+              marginLeft: "auto",
+              padding: "5px 14px",
+              fontSize: 12,
+            }}
             onClick={reset}
           >
             ← New run
@@ -49,10 +79,26 @@ export default function App() {
         )}
       </header>
 
-      {/* ── Screens ── */}
-      {screen === "home"     && <HomePage     onSubmit={goToTraining} />}
-      {screen === "training" && <TrainingPage jobId={jobId} modelId={modelId} onComplete={goToResults} />}
-      {screen === "results"  && <ResultsPage  results={results} modelId={modelId} jobId={jobId} onReset={reset} />}
+      {screen === "home" && (
+        <HomePage onSubmit={goToTraining} />
+      )}
+
+      {screen === "training" && savedJob && (
+        <TrainingPage
+          jobId={savedJob.jobId}
+          modelId={savedJob.modelId}
+          onComplete={goToResults}
+        />
+      )}
+
+      {screen === "results" && savedJob && (
+        <ResultsPage
+          results={results}
+          modelId={savedJob.modelId}
+          jobId={savedJob.jobId}
+          onReset={reset}
+        />
+      )}
     </div>
   );
 }
